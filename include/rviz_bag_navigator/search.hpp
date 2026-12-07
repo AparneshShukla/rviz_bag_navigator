@@ -28,6 +28,7 @@ struct SearchRule
   QString pattern;
   bool regex{false};
   bool only_changes{false};  // skip messages identical to the previous one (timestamps ignored)
+  bool plot{false};          // show its hits on the map (where the robot was)
   QColor color;
 };
 
@@ -44,6 +45,9 @@ public:
   /// The line of `text` that matched (first positive term), for the results list.
   QString snippet(const QString & text) const;
 
+  /// Matches any positive term, to highlight hits in the full message. Empty if none.
+  QRegularExpression highlightPattern() const;
+
 private:
   struct Term
   {
@@ -52,6 +56,8 @@ private:
     QRegularExpression re;
   };
   bool termMatches(const Term & term, const QString & text) const;
+  /// Where `term` matches in `text`: start, or -1; `len` gets the match length.
+  int termIndex(const Term & term, const QString & text, int * len) const;
 
   std::vector<Term> terms_;
   bool regex_{false};
@@ -64,9 +70,21 @@ struct SearchHit
   double offset_s;   // seconds from bag start
   int rule;          // index into the rule list
   QString topic;
-  QString snippet;   // matching line
+  QString snippet;   // the matching part of the message, on one line
   QString full;      // whole message text (capped)
 };
+
+/// Readable form of a formatted message: string fields that hold JSON (e.g. a std_msgs/String
+/// `data: "{\"a\": 1}"`) are unescaped and indented, key order kept. Other lines are unchanged.
+QString prettyMessageText(const QString & text);
+
+/// Indent JSON text (2 spaces), keeping key order and number formatting. Tolerates cut-off JSON.
+QString reindentJson(const QString & json);
+
+/// jq-like query on the JSON in `text` (the message itself, or the first string field holding
+/// JSON). Path: `.` `.key` `."odd key"` `[2]` `[]` (every element), chained, e.g.
+/// `.summary.state`, `.items[].name`. Returns the pretty result, or an empty string with `error`.
+QString jqQuery(const QString & text, const QString & path, QString * error);
 
 /// Distinct, readable colours for rules 0, 1, 2, ...
 QColor ruleColor(int index);

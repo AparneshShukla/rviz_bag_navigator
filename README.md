@@ -68,7 +68,7 @@ The panel only uses the standard player services (`seek`, `set_rate`, `toggle_pa
 
 ```bash
 mkdir -p ~/bagnav_ws/src && cd ~/bagnav_ws/src
-git clone <this repo> rviz_bag_navigator
+git clone https://github.com/AparneshShukla/rviz_bag_navigator.git
 cd ~/bagnav_ws
 rosdep install --from-paths src --ignore-src -y
 colcon build --packages-select rviz_bag_navigator
@@ -94,6 +94,10 @@ source install/setup.bash
 - Plotting numeric fields over the bag
 - Export of search hits to CSV
 
+## Contributing
+
+Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## License
 
-Apache-2.0
+Apache-2.0. See [LICENSE](LICENSE).

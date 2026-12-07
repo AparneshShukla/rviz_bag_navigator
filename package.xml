@@ -8,9 +8,13 @@
     re-sends latched topics after seeks, watches many topics at once, and searches
     the bag with colour-coded, grep-like rules shown on the timeline.
   </description>
-  <!-- TODO: fill in your name and public email before publishing -->
-  <maintainer email="you@example.com">Your Name</maintainer>
+  <maintainer email="aparneshukla@gmail.com">Aparnesh Shukla</maintainer>
   <license>Apache-2.0</license>
+
+  <url type="website">https://github.com/AparneshShukla/rviz_bag_navigator</url>
+  <url type="repository">https://github.com/AparneshShukla/rviz_bag_navigator</url>
+  <url type="bugtracker">https://github.com/AparneshShukla/rviz_bag_navigator/issues</url>
+  <author email="aparneshukla@gmail.com">Aparnesh Shukla</author>
 
   <buildtool_depend>ament_cmake</buildtool_depend>
 
@@ -22,6 +26,11 @@
   <depend>rosbag2_storage</depend>
   <depend>rosbag2_interfaces</depend>
   <depend>rosgraph_msgs</depend>
+  <depend>tf2</depend>
+  <depend>tf2_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>nav_msgs</depend>
+  <depend>visualization_msgs</depend>
   <depend>rcpputils</depend>
   <depend>rmw</depend>
   <depend>rosidl_runtime_cpp</depend>

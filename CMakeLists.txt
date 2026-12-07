@@ -17,6 +17,11 @@ find_package(rosbag2_cpp REQUIRED)
 find_package(rosbag2_storage REQUIRED)
 find_package(rosbag2_interfaces REQUIRED)
 find_package(rosgraph_msgs REQUIRED)
+find_package(tf2 REQUIRED)
+find_package(tf2_msgs REQUIRED)
+find_package(geometry_msgs REQUIRED)
+find_package(nav_msgs REQUIRED)
+find_package(visualization_msgs REQUIRED)
 find_package(rcpputils REQUIRED)
 find_package(rmw REQUIRED)
 find_package(rosidl_runtime_cpp REQUIRED)
@@ -42,10 +47,14 @@ set(CMAKE_AUTOMOC ON)
 add_library(${PROJECT_NAME} SHARED
   include/rviz_bag_navigator/bag_navigator_panel.hpp
   include/rviz_bag_navigator/message_formatter.hpp
+  include/rviz_bag_navigator/message_view.hpp
   include/rviz_bag_navigator/search.hpp
+  include/rviz_bag_navigator/map_plot.hpp
   src/bag_navigator_panel.cpp
   src/message_formatter.cpp
+  src/message_view.cpp
   src/search.cpp
+  src/map_plot.cpp
 )
 target_include_directories(${PROJECT_NAME} PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -61,6 +70,11 @@ target_link_libraries(${PROJECT_NAME}
   rosbag2_storage::rosbag2_storage
   ${rosbag2_interfaces_TARGETS}
   ${rosgraph_msgs_TARGETS}
+  tf2::tf2
+  ${tf2_msgs_TARGETS}
+  ${geometry_msgs_TARGETS}
+  ${nav_msgs_TARGETS}
+  ${visualization_msgs_TARGETS}
   Qt${BAGNAV_QT_MAJOR}::Widgets
   LibLZMA::LibLZMA
 )
@@ -86,6 +100,6 @@ install(DIRECTORY include/ DESTINATION include/${PROJECT_NAME})
 
 ament_export_targets(export_${PROJECT_NAME})
 ament_export_dependencies(rclcpp rviz_common pluginlib rosbag2_compression rosbag2_cpp rosbag2_storage
-  rosbag2_interfaces rosgraph_msgs rcpputils rmw rosidl_runtime_cpp
+  rosbag2_interfaces rosgraph_msgs tf2 tf2_msgs geometry_msgs nav_msgs visualization_msgs rcpputils rmw rosidl_runtime_cpp
   rosidl_typesupport_introspection_cpp)
 ament_package()

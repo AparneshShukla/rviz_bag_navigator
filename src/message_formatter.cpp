@@ -6,6 +6,7 @@
 #include <cstring>
 #include <iomanip>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -184,6 +185,9 @@ private:
 MessageFormatter::MessageFormatter(const std::string & type)
 : type_(type)
 {
+  // formatters are made on several threads; loading type support is not thread-safe
+  static std::mutex load_mutex;
+  std::lock_guard<std::mutex> lock(load_mutex);
   try {
     ts_lib_ = rclcpp::get_typesupport_library(type, "rosidl_typesupport_cpp");
     ts_ = typeSupportHandle(type, "rosidl_typesupport_cpp", *ts_lib_);
