@@ -1,0 +1,4 @@
+build/
+install/
+log/
+.rviz_bag_navigator/

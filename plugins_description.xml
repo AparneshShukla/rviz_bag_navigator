@@ -1,0 +1,11 @@
+<library path="rviz_bag_navigator">
+  <class
+    name="rviz_bag_navigator/BagNavigator"
+    type="rviz_bag_navigator::BagNavigatorPanel"
+    base_class_type="rviz_common::Panel">
+    <description>
+      Navigate ros2 bag playback: timeline seek, play/pause/step/rate, keep latched
+      topics after backward seeks, and jump to string-topic events.
+    </description>
+  </class>
+</library>
