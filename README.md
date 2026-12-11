@@ -27,6 +27,7 @@ Status line
 - **Player auto-detection.** The panel finds the running `ros2 bag play` node (normally `/rosbag2_player`). Controls are greyed out while no player is running.
 - **Start/Stop player** from the panel, or use a player you started yourself (it needs `--clock`).
 - **Reset** stops the player and clears the bag, results and timeline. Your rules and watched topics are kept.
+- **Wall-clock time.** The button next to the time (`mm:ss`) switches every time in the panel to the real time the message was recorded, in a time zone you pick: **Asia/Kolkata**, UTC, your system zone, or any other. The time label then shows e.g. `14:32:05.12 IST` above `03:12.40 / 14:55.00`, and search hits, Watch times and history headers use it too. **Go to** then takes clock times (`14:32`, `14:32:05.5`, `2026-12-09 14:32:05`); `+8:30` or plain seconds still count from the bag start. Hovering the timeline always shows both. Bags recorded with sim time have no real dates, so they stay in mm:ss.
 
 **Search tab: find where things happen in the bag**
 - Add as many **rules** as you like. Each rule has a topic, a **Find** pattern and a **colour**. Rules can use **any message type**, not only strings. Messages are turned into text like `ros2 topic echo` output, and the pattern is matched against that text.
@@ -42,6 +43,9 @@ Status line
   - in the results list, coloured per rule, with the whole message below when you select one;
   - as ticks in that rule's **coloured lane above the timeline**. Click a lane to jump there.
 - Double-click a hit or use **Prev / Next hit** to jump (2 s early by default). Untick **On** to hide a rule's hits without searching again.
+
+**Times inside messages**
+- In the Readable view, a `sec` / `nanosec` pair that is a real date (such as `header.stamp`) shows that date on its parent line, e.g. `stamp  2026-12-09 14:32:05.123 IST`. Number fields named like `*time*` / `*stamp*` holding seconds, ms, µs or ns since 1970 get it next to the number. Copy still gives the plain number. Durations, sim time and time since boot are left alone.
 
 **Watch tab: see many topics at once**
 - Add any number of topics, from the bag or live. Each row shows the bag time of the latest message, its age, the message count, and the value on one line.

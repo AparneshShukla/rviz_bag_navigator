@@ -50,11 +50,13 @@ add_library(${PROJECT_NAME} SHARED
   include/rviz_bag_navigator/message_view.hpp
   include/rviz_bag_navigator/search.hpp
   include/rviz_bag_navigator/map_plot.hpp
+  include/rviz_bag_navigator/time_display.hpp
   src/bag_navigator_panel.cpp
   src/message_formatter.cpp
   src/message_view.cpp
   src/search.cpp
   src/map_plot.cpp
+  src/time_display.cpp
 )
 target_include_directories(${PROJECT_NAME} PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

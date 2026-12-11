@@ -2,6 +2,7 @@
 #include "rviz_bag_navigator/bag_navigator_panel.hpp"
 #include "rviz_bag_navigator/message_view.hpp"
 #include "rviz_bag_navigator/profile.hpp"
+#include "rviz_bag_navigator/time_display.hpp"
 
 #include <QApplication>
 #include <QCheckBox>
@@ -33,6 +34,8 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QGroupBox>
+#include <QElapsedTimer>
+#include <QHelpEvent>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QIcon>
@@ -70,6 +73,7 @@
 #include <QTextStream>
 #include <QTimer>
 #include <QToolButton>
+#include <QToolTip>
 #include <QTreeWidget>
 #include <QVBoxLayout>
 
@@ -150,6 +154,16 @@ QString fmtTime(double sec)
   const int minutes = static_cast<int>(sec / 60.0);
   const double rest = sec - minutes * 60.0;
   return QString("%1:%2").arg(minutes, 2, 10, QChar('0')).arg(rest, 5, 'f', 2, QChar('0'));
+}
+
+// A time in another bag (folder search): mm:ss, or the clock time if that is chosen and the
+// bag's times are real dates.
+QString folderHitTime(double offset_s, int64_t bag_start, bool full)
+{
+  if (!timeDisplay().clock || !isEpochNs(bag_start)) {
+    return fmtTime(offset_s);
+  }
+  return fmtClock(bag_start + static_cast<int64_t>(offset_s * 1e9), full);
 }
 
 // "8:30", "8:30.5" or plain seconds "510"
@@ -541,6 +555,10 @@ std::string decompressedCopy(const std::string & uri, rosbag2_storage::BagMetada
   };
   std::vector<Item> items;
   bool ready = out.exists("metadata.yaml");
+  // What the copy was made from: name, size and mtime of each source file. Compared for
+  // equality, not "copy newer than source": bags off a robot often carry mtimes in the
+  // future (wrong clock or timezone), which made every start decompress again.
+  QString stamp;
   for (const auto & rel : md.relative_file_paths) {
     QFileInfo src(bag.filePath(QString::fromStdString(rel)));
     Item item{src, src.fileName(), Packing::None};
@@ -552,8 +570,15 @@ std::string decompressedCopy(const std::string & uri, rosbag2_storage::BagMetada
       item.packing = Packing::Rosbag2;
     }
     const QFileInfo have(out.filePath(item.name));
-    ready = ready && have.exists() && have.lastModified() >= item.src.lastModified();
+    ready = ready && have.exists();
+    stamp += QString("%1\t%2\t%3\n").arg(item.src.fileName()).arg(item.src.size())
+      .arg(item.src.lastModified().toMSecsSinceEpoch());
     items.push_back(item);
+  }
+  const QString stamp_path = out.filePath("source.stamp");
+  if (ready) {
+    QFile f(stamp_path);
+    ready = f.open(QIODevice::ReadOnly) && QString::fromUtf8(f.readAll()) == stamp;
   }
   if (ready) {
     registerCache(cache);
@@ -562,6 +587,7 @@ std::string decompressedCopy(const std::string & uri, rosbag2_storage::BagMetada
   }
 
   QFile::remove(out.filePath("metadata.yaml"));  // the copy is not valid until this is back
+  QFile::remove(stamp_path);
   QDir tmp(out.filePath("tmp"));
   tmp.removeRecursively();
   if (!QDir().mkpath(tmp.path())) {
@@ -642,6 +668,14 @@ std::string decompressedCopy(const std::string & uri, rosbag2_storage::BagMetada
   for (size_t i = 0; i < md.files.size() && i < items.size(); ++i) {
     md.files[i].path = items[i].name.toStdString();
   }
+  {
+    QFile f(stamp_path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
+      f.write(stamp.toUtf8()) != stamp.toUtf8().size())
+    {
+      throw std::runtime_error("cannot write to " + cache.toStdString());
+    }
+  }
   rosbag2_storage::MetadataIo().write_metadata(cache.toStdString(), md);
   registerCache(cache);
   // A new copy: make room under the limit by dropping the least recently used others.
@@ -697,6 +731,11 @@ void setButtonColor(QPushButton * b, const QColor & c)
 // RViz dies for any reason (crash, kill -9), so no orphaned `ros2 bag play` is left behind.
 void dieWithParent(pid_t parent)
 {
+  // Own session and process group: a Ctrl+C in RViz's terminal (or any signal sent to
+  // RViz's process group) must not also reach the player, and a SIGINT meant for the
+  // player must never reach RViz: rclcpp shuts RViz's ROS side down on SIGINT while the
+  // window stays open, so every display and this panel silently stop receiving.
+  ::setsid();
   ::prctl(PR_SET_PDEATHSIG, SIGTERM);
   if (::getppid() != parent) {  // RViz died between fork and prctl
     ::_exit(1);
@@ -792,6 +831,10 @@ std::vector<LocalPlayer> findLocalPlayers(qint64 except_pid)
 }
 
 constexpr int kSeekSettleMs = 200;  // seek requests closer together than this become one
+// Seeks actually sent are at least this far apart: every seek makes RViz reset all its
+// displays, and resets in quick succession are what backed RViz up. Clicks in between
+// merge into one jump to the last target.
+constexpr int kSeekMinGapMs = 1000;
 }  // namespace
 
 // ================================================================ WatchSyncWorker
@@ -1354,6 +1397,16 @@ void EventStrip::paintEvent(QPaintEvent *)
   }
 }
 
+int EventStrip::valueAt(int x) const
+{
+  int x0 = 0, span = 1;
+  if (!grooveSpan(x0, span)) {
+    return -1;
+  }
+  return QStyle::sliderValueFromPosition(
+    slider_->minimum(), slider_->maximum(), std::clamp(x - x0, 0, span), span);
+}
+
 void EventStrip::mousePressEvent(QMouseEvent * event)
 {
   int x0 = 0, span = 1;
@@ -1502,11 +1555,19 @@ BagNavigatorPanel::BagNavigatorPanel(QWidget * parent)
   time_label_->setMinimumWidth(130);
   time_row->addWidget(time_label_);
   cl->addLayout(time_row);
+  slider_->installEventFilter(this);  // tooltip: the time under the mouse, see eventFilter()
+  strip_->installEventFilter(this);
+
+  time_mode_btn_ = new QToolButton;
+  time_mode_btn_->setAutoRaise(true);
+  time_mode_btn_->setToolTip(
+    "How times are shown: mm:ss from the bag start, or the wall-clock time in a time zone "
+    "you choose (e.g. Asia/Kolkata)");
+  time_row->addWidget(time_mode_btn_);
 
   goto_edit_ = new QLineEdit;
   goto_edit_->setPlaceholderText("go to");
-  goto_edit_->setToolTip("Go to a bag time: type it and press Enter, e.g. 8:30 or 510");
-  goto_edit_->setMaximumWidth(70);
+  goto_edit_->setMaximumWidth(90);
   time_row->addWidget(goto_edit_);
   playback_box_->setEnabled(false);
   root->addWidget(playback_box_);
@@ -1869,6 +1930,17 @@ BagNavigatorPanel::BagNavigatorPanel(QWidget * parent)
   status_label_->setWordWrap(false);
   status_label_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
   status_row->addWidget(status_label_, 1);
+  // History: the line above is replaced by every new message, so keep them (with time and
+  // severity) and show them in full on demand.
+  status_history_btn_ = new QToolButton;
+  status_history_btn_->setAutoRaise(true);
+  status_history_btn_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+  status_history_btn_->setIcon(
+    QIcon::fromTheme("document-open-recent", style()->standardIcon(QStyle::SP_FileDialogDetailedView)));
+  status_history_btn_->setToolTip("Status history: every message in full, with time (click)");
+  status_row->addWidget(status_history_btn_);
+  connect(status_history_btn_, &QToolButton::clicked, this, &BagNavigatorPanel::showStatusHistory);
+  status_label_->setCursor(Qt::PointingHandCursor);
   // At most two lines (the rest is elided, the whole text is the tooltip), so a long bag
   // path does not take the height the controls need.
   status_label_->installEventFilter(this);  // re-elide on resize, see eventFilter()
@@ -1897,6 +1969,8 @@ BagNavigatorPanel::BagNavigatorPanel(QWidget * parent)
     });
   connect(rate_spin_, &QDoubleSpinBox::editingFinished, this, &BagNavigatorPanel::onRateChanged);
   connect(goto_edit_, &QLineEdit::returnPressed, this, &BagNavigatorPanel::onGoTo);
+  connect(time_mode_btn_, &QToolButton::clicked, this, &BagNavigatorPanel::showTimeModeMenu);
+  updateTimeControls();
   connect(slider_, &QSlider::sliderReleased, this, &BagNavigatorPanel::onSliderReleased);
   connect(slider_, &QSlider::sliderMoved, this, &BagNavigatorPanel::onSliderMoved);
   connect(strip_, &EventStrip::clicked, this, [this](int ms) {seekOffset(ms / 1000.0);});
@@ -1961,13 +2035,51 @@ BagNavigatorPanel::~BagNavigatorPanel()
     folder_cancel_->store(true);
   }
   watches_.clear();  // drop subscriptions before anything else goes away
+  stopRos();
   watch_worker_.reset();  // stops and joins its thread
   stopOwnPlayer();
 }
 
+void BagNavigatorPanel::startRos()
+{
+  static std::atomic<int> count{0};
+  const std::string name =
+    "rviz_bag_navigator_" + std::to_string(getpid()) + "_" + std::to_string(count++);
+  node_ = std::make_shared<rclcpp::Node>(
+    name, rclcpp::NodeOptions().start_parameter_services(false)
+    .start_parameter_event_publisher(false));
+  executor_ = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
+  executor_->add_node(node_);
+  auto exec = executor_;
+  spin_thread_ = std::thread([exec]() {
+#ifdef __linux__
+      prctl(PR_SET_NAME, "bagnav_ros", 0, 0, 0);
+#endif
+      try {
+        exec->spin();
+      } catch (const std::exception & e) {
+        std::fprintf(stderr, "[rviz_bag_navigator] ROS thread stopped: %s\n", e.what());
+      }
+    });
+}
+
+void BagNavigatorPanel::stopRos()
+{
+  if (executor_) {
+    executor_->cancel();
+  }
+  if (spin_thread_.joinable()) {
+    spin_thread_.join();
+  }
+  if (executor_ && node_) {
+    executor_->remove_node(node_);
+  }
+  executor_.reset();
+}
+
 void BagNavigatorPanel::onInitialize()
 {
-  node_ = getDisplayContext()->getRosNodeAbstraction().lock()->get_raw_node();
+  startRos();
   auto clock = clock_;
   clock_sub_ = node_->create_subscription<rosgraph_msgs::msg::Clock>(
     "/clock", rclcpp::QoS(1).best_effort(),
@@ -2211,6 +2323,25 @@ bool BagNavigatorPanel::eventFilter(QObject * watched, QEvent * event)
   if (watchDragEvent(watched, event)) {
     return true;
   }
+  if ((watched == slider_ || watched == strip_) && event->type() == QEvent::ToolTip &&
+    start_ns_ != 0)
+  {
+    auto * help = static_cast<QHelpEvent *>(event);
+    const QPoint at = strip_->mapFromGlobal(help->globalPos());
+    const int ms = strip_->valueAt(at.x());
+    if (ms >= 0) {
+      QString tip = timelineTip(ms);
+      if (watched == strip_) {
+        tip += "\n\n" + strip_->toolTip();
+      }
+      QToolTip::showText(help->globalPos(), tip, static_cast<QWidget *>(watched));
+      return true;
+    }
+  }
+  if (watched == status_label_ && event->type() == QEvent::MouseButtonRelease) {
+    showStatusHistory();
+    return true;
+  }
   if (watched == status_label_ && event->type() == QEvent::Resize) {
     showStatus();
     return false;
@@ -2372,6 +2503,8 @@ void BagNavigatorPanel::save(rviz_common::Config config) const
     c.mapSetValue("Color", r.color.name());
   }
   config.mapSetValue("WatchColumns", static_cast<int>(watch_columns_));
+  config.mapSetValue("TimeDisplay", timeDisplay().clock ? "clock" : "offset");
+  config.mapSetValue("TimeZone", QString::fromUtf8(timeDisplay().zone_id));
   rviz_common::Config watch = config.mapMakeChild("Watch");
   for (const auto & w : watches_) {
     rviz_common::Config c = watch.listAppendNew();
@@ -2454,6 +2587,13 @@ void BagNavigatorPanel::load(const rviz_common::Config & config)
   }
 
   config.mapGetString("RobotFrame", &robot_frame_);
+  {
+    QString mode, zone;
+    if (config.mapGetString("TimeDisplay", &mode)) {
+      config.mapGetString("TimeZone", &zone);
+      setTimeDisplayAll(mode == "clock", zone.toUtf8());
+    }
+  }
   config.mapGetBool("MapShowPath", &map_path_);
   const rviz_common::Config rules = config.mapGetChild("Rules");
   if (rules.isValid() && rules.listLength() > 0) {
@@ -2590,7 +2730,7 @@ void BagNavigatorPanel::clearBag()
   clearMapMarkers();
   strip_->setLanes({});
   slider_->setRange(0, 0);
-  time_label_->setText("--:-- / --:--");
+  updateTimeControls();
   refreshTopicCombos();
 }
 
@@ -2671,7 +2811,7 @@ bool BagNavigatorPanel::loadBag(const QString & path)
   bag_path_ = QString::fromStdString(uri);
   bag_edit_->setText(bag_path_);
   slider_->setRange(0, static_cast<int>(duration_s_ * 1000.0));
-  time_label_->setText("--:-- / " + fmtTime(duration_s_));
+  updateTimeControls();  // the zone's short name, and whether this bag has real dates
   refreshTopicCombos();
   setStatus(
     QString("Bag loaded: %1 long, %2 topics. Press Start player, or Search.")
@@ -2855,8 +2995,10 @@ void BagNavigatorPanel::setPlayerBase(const QString & base)
     auto next = node_->create_client<rosbag2_interfaces::srv::PlayNext>(b + "/play_next");
     auto paused = node_->create_client<rosbag2_interfaces::srv::IsPaused>(b + "/is_paused");
     auto pause = node_->create_client<rosbag2_interfaces::srv::Pause>(b + "/pause");
+    auto resume = node_->create_client<rosbag2_interfaces::srv::Resume>(b + "/resume");
     auto burst = node_->create_client<rosbag2_interfaces::srv::Burst>(b + "/burst");
     pause_client_ = pause;
+    resume_client_ = resume;
     burst_client_ = burst;
     seek_client_ = seek;
     rate_client_ = rate;
@@ -3078,7 +3220,13 @@ void BagNavigatorPanel::stopOwnPlayer()
     return;
   }
 #ifdef Q_OS_UNIX
-  ::kill(static_cast<pid_t>(player_->processId()), SIGINT);  // clean shutdown like Ctrl+C
+  // pid <= 0 would signal RViz's own process group (or everything): never.
+  const auto pid = static_cast<pid_t>(player_->processId());
+  if (pid > 0) {
+    ::kill(pid, SIGINT);  // clean shutdown like Ctrl+C
+  } else {
+    player_->terminate();
+  }
 #else
   player_->terminate();
 #endif
@@ -3120,7 +3268,9 @@ bool BagNavigatorPanel::stopForeignPlayers(const QString & purpose)
     };
   for (int sig : {SIGINT, SIGKILL}) {  // like Ctrl+C first, force after 3 s
     for (const auto & p : players) {
-      ::kill(static_cast<pid_t>(p.pid), sig);
+      if (p.pid > 0 && p.pid != ::getpid()) {
+        ::kill(static_cast<pid_t>(p.pid), sig);
+      }
     }
     for (int i = 0; i < 30 && anyAlive(); ++i) {
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -3269,6 +3419,13 @@ void BagNavigatorPanel::cacheLatchedTopics()
             msg += " Cache limit reached: some later messages are not kept.";
           }
           setStatus(msg);
+          // The player may already be past them: a start that resumes mid-bag jumps over the
+          // map before this cache was ready (it waits for the decompression), and a seek
+          // meanwhile found nothing to send. Send what applies at the current position now.
+          const double off = currentOffset();
+          if (playerReady() && std::isfinite(off)) {
+            republishLatched(start_ns_ + static_cast<int64_t>(off * kNs), true);
+          }
         }, Qt::QueuedConnection);
     }).detach();
 }
@@ -3378,8 +3535,14 @@ void BagNavigatorPanel::seekOffset(double offset_s)
   pending_seek_s_ = std::clamp(offset_s, 0.0, duration_s_);
   const QSignalBlocker block(slider_);  // show the target now, the seek follows shortly
   slider_->setValue(static_cast<int>(*pending_seek_s_ * 1000.0));
-  time_label_->setText(fmtTime(*pending_seek_s_) + " / " + fmtTime(duration_s_));
-  seek_timer_->start();  // (re)starts: a further request within kSeekSettleMs replaces this one
+  setTimeLabel(*pending_seek_s_);
+  // (Re)starts: a further request before it fires replaces this one. Waits for the clicking
+  // to stop (kSeekSettleMs) and for kSeekMinGapMs since the last seek sent.
+  int delay = kSeekSettleMs;
+  if (last_seek_sent_.isValid()) {
+    delay = static_cast<int>(std::max<qint64>(delay, kSeekMinGapMs - last_seek_sent_.elapsed()));
+  }
+  seek_timer_->start(delay);
 }
 
 void BagNavigatorPanel::flushSeek()
@@ -3395,13 +3558,44 @@ void BagNavigatorPanel::flushSeek()
     step_after_seek_ = false;
     return;
   }
+  if (jump_back_busy_) {
+    seek_timer_->start(kSeekSettleMs);  // the jump back before this one is still settling
+    return;
+  }
   const int64_t target = start_ns_ + static_cast<int64_t>(*pending_seek_s_ * kNs);
   pending_seek_s_.reset();
   const bool step = step_after_seek_;
   step_after_seek_ = false;
-  if (sendSeek(target)) {
+  const int64_t now = clock_->load();
+  const bool back = now >= 0 && target < now;
+  if (!back) {
+    finishSeek(target, step, false, false);
+    return;
+  }
+  // Back in time: RViz resets, clearing every display's TF queue. In Humble that clear can
+  // deadlock with RViz's TF thread taking in /tf at the same moment (tf2_ros::MessageFilter
+  // locks in the opposite order), which freezes RViz for good. So jump back only with the
+  // player paused, and play on once the displays are rebuilt.
+  const bool was_playing = paused_.load() == 0;
+  jump_back_busy_ = true;
+  ++revive_gen_;  // the tick's own rebuild is not needed for this jump
+  const bool asked = ensurePaused();
+  QTimer::singleShot(
+    asked ? 250 : 0, this, [this, target, step, was_playing]() {
+      finishSeek(target, step, true, was_playing);
+    });
+}
+
+void BagNavigatorPanel::finishSeek(int64_t target, bool step, bool back, bool was_playing)
+{
+  if (!sendSeek(target)) {
+    jump_back_busy_ = false;
+    return;
+  }
+  {
+    last_seek_sent_.start();
     const QString mark =
-      "=== jumped to " + fmtTime(static_cast<double>(target - start_ns_) / kNs) + " ===";
+      "=== jumped to " + fmtAt(static_cast<double>(target - start_ns_) / kNs) + " ===";
     for (size_t i = 0; i < watches_.size(); ++i) {
       auto & w = watches_[i];
       if (!w.history) {
@@ -3416,16 +3610,43 @@ void BagNavigatorPanel::flushSeek()
         appendWatchDetail(w, {mark});
       }
     }
-    // back in time: RViz resets and forgets the latched topics
-    const int64_t now = clock_->load();
-    scheduleRepublish(target, now < 0 || target < now);
     syncWatchesTo(target);
-    if (step && paused_.load() == 1) {
-      // While paused a seek publishes nothing: play one step so the displays update.
-      const double secs = step_back_spin_->value();
-      QTimer::singleShot(150, this, [this, secs]() {burstFor(secs, "Stepped back");});
+    if (!back) {
+      scheduleRepublish(target, false);
+      return;
     }
+    // RViz resets when /clock jumps; give it that moment, with nothing else arriving.
+    ++revive_gen_;
+    const uint64_t gen = revive_gen_;
+    QTimer::singleShot(
+      500, this, [this, gen, target, was_playing, step]() {
+        if (gen == revive_gen_) {
+          rebuildAfterJumpBack(target, was_playing, step);
+        } else {
+          jump_back_busy_ = false;
+        }
+      });
   }
+}
+
+// With the player paused (no /tf coming in): rebuild the displays, re-send the latched
+// topics, then play on (or play the one step of a step back).
+void BagNavigatorPanel::rebuildAfterJumpBack(int64_t at, bool was_playing, bool step)
+{
+  reviveDisplays();
+  republishLatched(at, true);
+  QTimer::singleShot(
+    300, this, [this, was_playing, step]() {
+      jump_back_busy_ = false;
+      if (step) {
+        burstFor(step_back_spin_->value(), "Stepped back");
+      } else if (was_playing) {
+        ++*paused_epoch_;
+        if (callAsync(resume_client_, std::make_shared<rosbag2_interfaces::srv::Resume::Request>())) {
+          paused_.store(0);
+        }
+      }
+    });
 }
 
 double BagNavigatorPanel::seekBase() const
@@ -3435,9 +3656,48 @@ double BagNavigatorPanel::seekBase() const
 
 void BagNavigatorPanel::onTogglePause()
 {
-  if (!callAsync(toggle_client_, std::make_shared<rosbag2_interfaces::srv::TogglePaused::Request>())) {
+  if (!toggle_client_ || !toggle_client_->service_is_ready()) {
     setStatus("No player found. Start the player first.");
+    return;
   }
+  ++*paused_epoch_;  // earlier IsPaused replies are out of date now
+  const int p = paused_.load();
+  if (p >= 0) {
+    paused_.store(1 - p);  // show it at once; the check below confirms it
+  }
+  auto alive = alive_;
+  toggle_client_->async_send_request(
+    std::make_shared<rosbag2_interfaces::srv::TogglePaused::Request>(),
+    [this, alive](rclcpp::Client<rosbag2_interfaces::srv::TogglePaused>::SharedFuture) {
+      QMetaObject::invokeMethod(
+        qApp, [this, alive]() {
+          if (alive->load()) {
+            queryPaused();  // the real state, right after the player acted
+          }
+        }, Qt::QueuedConnection);
+    });
+}
+
+void BagNavigatorPanel::queryPaused()
+{
+  if (!paused_client_ || !paused_client_->service_is_ready()) {
+    return;
+  }
+  auto alive = alive_;
+  auto epoch = paused_epoch_;
+  const uint64_t sent = epoch->load();
+  paused_client_->async_send_request(
+    std::make_shared<rosbag2_interfaces::srv::IsPaused::Request>(),
+    [this, alive, epoch, sent](rclcpp::Client<rosbag2_interfaces::srv::IsPaused>::SharedFuture f) {
+      if (!alive->load() || epoch->load() != sent) {
+        return;  // the user toggled since this was asked
+      }
+      try {
+        paused_.store(f.get()->paused ? 1 : 0);
+      } catch (const std::exception &) {
+        paused_.store(-1);
+      }
+    });
 }
 
 // rosbag2 steps only while paused. Returns true if a pause was just requested.
@@ -3446,6 +3706,7 @@ bool BagNavigatorPanel::ensurePaused()
   if (paused_.load() == 1) {
     return false;
   }
+  ++*paused_epoch_;
   if (callAsync(pause_client_, std::make_shared<rosbag2_interfaces::srv::Pause::Request>())) {
     paused_.store(1);  // the once-a-second IsPaused check confirms it
   } else {
@@ -3538,12 +3799,193 @@ void BagNavigatorPanel::onRateChanged()
 
 void BagNavigatorPanel::onGoTo()
 {
+  QString text = goto_edit_->text().trimmed();
+  // Wall clock shown: "14:32" is a clock time; "+8:30" or plain seconds are from the start.
+  if (clockShown() && text.contains(':') && !text.startsWith('+')) {
+    QString err;
+    const auto ns = parseClock(
+      text, start_ns_, start_ns_ + static_cast<int64_t>(duration_s_ * kNs), &err);
+    if (!ns) {
+      setStatus("Go to: " + err + ". Use +8:30 for 8:30 from the start.");
+      return;
+    }
+    seekOffset(static_cast<double>(*ns - start_ns_) / kNs);
+    return;
+  }
+  if (text.startsWith('+')) {
+    text.remove(0, 1);
+  }
   double t = 0.0;
-  if (!parseTime(goto_edit_->text(), t)) {
-    setStatus("Go to: use mm:ss (e.g. 8:30) or seconds.");
+  if (!parseTime(text, t)) {
+    setStatus(
+      clockShown() ? "Go to: use a clock time (14:32:05), or +mm:ss / seconds from the start." :
+      "Go to: use mm:ss (e.g. 8:30) or seconds.");
     return;
   }
   seekOffset(t);
+}
+
+// ================================================================ time display
+bool BagNavigatorPanel::clockShown() const
+{
+  return timeDisplay().clock && isEpochNs(start_ns_);
+}
+
+QString BagNavigatorPanel::fmtAt(double offset_s, bool full) const
+{
+  if (!clockShown() || !std::isfinite(offset_s)) {
+    return fmtTime(offset_s);
+  }
+  return fmtClock(start_ns_ + static_cast<int64_t>(offset_s * kNs), full);
+}
+
+void BagNavigatorPanel::setTimeLabel(double offset_s)
+{
+  const QString offset = fmtTime(offset_s) + " / " + fmtTime(duration_s_);
+  if (!clockShown()) {
+    time_label_->setText(std::isfinite(offset_s) ? offset : "--:-- / " + fmtTime(duration_s_));
+    time_label_->setToolTip({});
+    return;
+  }
+  const double at = std::isfinite(offset_s) ? offset_s : 0.0;
+  const int64_t ns = start_ns_ + static_cast<int64_t>(at * kNs);
+  time_label_->setText(
+    (std::isfinite(offset_s) ? fmtClock(ns, false) + " " + zoneAbbrev(ns) :
+    QString("--:--:--")) + "\n" + (std::isfinite(offset_s) ? offset :
+    "--:-- / " + fmtTime(duration_s_)));
+  time_label_->setToolTip(
+    std::isfinite(offset_s) ? fmtClock(ns, true) + "\n" + offset + " from the bag start" :
+    "Bag runs from " + fmtClock(start_ns_, true) + "\nto " +
+    fmtClock(start_ns_ + static_cast<int64_t>(duration_s_ * kNs), true));
+}
+
+QString BagNavigatorPanel::timelineTip(int ms) const
+{
+  const double off = ms / 1000.0;
+  QString tip = fmtTime(off) + " from the start";
+  if (isEpochNs(start_ns_)) {  // the clock time is useful even while mm:ss is chosen
+    tip += "\n" + fmtClock(start_ns_ + static_cast<int64_t>(off * kNs), true);
+  }
+  return tip;
+}
+
+void BagNavigatorPanel::showTimeModeMenu()
+{
+  QMenu menu(this);
+  const TimeDisplay cur = timeDisplay();
+  auto add = [&](const QString & text, bool clock, const QByteArray & zone) {
+      QAction * a = menu.addAction(text);
+      a->setCheckable(true);
+      a->setChecked(cur.clock == clock && (!clock || cur.zone_id == zone));
+      connect(a, &QAction::triggered, this, [this, clock, zone, cur]() {
+          // mm:ss keeps the zone, for the times marked in messages
+          setTimeDisplayAll(clock, clock ? zone : cur.zone_id);
+          noteTimeDisplay();
+        });
+    };
+  add("Bag time: mm:ss from the start", false, {});
+  menu.addSection("Wall clock (when the message was recorded)");
+  QList<QByteArray> zones = {"Asia/Kolkata", "UTC", QByteArray()};
+  if (!cur.zone_id.isEmpty() && !zones.contains(cur.zone_id)) {
+    zones.insert(2, cur.zone_id);
+  }
+  for (const QByteArray & z : zones) {
+    add(zoneLabel(z), true, z);
+  }
+  QAction * other = menu.addAction("Other time zone…");
+  connect(other, &QAction::triggered, this, [this]() {
+      QStringList ids;
+      for (const QByteArray & id : QTimeZone::availableTimeZoneIds()) {
+        ids << QString::fromUtf8(id);
+      }
+      bool ok = false;
+      const QString id = QInputDialog::getItem(
+        this, "Time zone", "Show times in (type to search, e.g. Europe/Berlin):", ids,
+        std::max(0, static_cast<int>(ids.indexOf(QString::fromUtf8(timeDisplay().zone_id)))),
+        true, &ok);
+      if (!ok || id.isEmpty()) {
+        return;
+      }
+      if (!QTimeZone::isTimeZoneIdAvailable(id.toUtf8())) {
+        setStatus("Unknown time zone: " + id + ".");
+        return;
+      }
+      setTimeDisplayAll(true, id.toUtf8());
+      noteTimeDisplay();
+    });
+  menu.exec(time_mode_btn_->mapToGlobal(QPoint(0, time_mode_btn_->height())));
+}
+
+void BagNavigatorPanel::setTimeDisplayAll(bool clock, const QByteArray & zone_id)
+{
+  setTimeDisplay({clock, zone_id});
+  for (BagNavigatorPanel * p : instances()) {
+    p->onTimeDisplayChanged();
+  }
+  // Message views (also popped-out ones) mark stamps in the chosen zone.
+  for (QWidget * w : QApplication::allWidgets()) {
+    if (auto * v = qobject_cast<MessageView *>(w)) {
+      v->refresh();
+    }
+  }
+}
+
+void BagNavigatorPanel::noteTimeDisplay()
+{
+  const TimeDisplay & d = timeDisplay();
+  if (!d.clock) {
+    setStatus("Times shown as mm:ss from the bag start.");
+  } else if (start_ns_ != 0 && !isEpochNs(start_ns_)) {
+    setStatus(
+      "This bag's times are not real dates (recorded with sim time?), so it stays in mm:ss.");
+  } else {
+    setStatus("Times shown as wall clock in " + zoneLabel(d.zone_id) + ".");
+  }
+}
+
+void BagNavigatorPanel::onTimeDisplayChanged()
+{
+  if (!time_mode_btn_) {
+    return;
+  }
+  updateTimeControls();
+  if (!hits_.empty()) {
+    refillResults();
+  }
+  if (folder_tree_) {
+    for (int t = 0; t < folder_tree_->topLevelItemCount(); ++t) {
+      QTreeWidgetItem * top = folder_tree_->topLevelItem(t);
+      for (int c = 0; c < top->childCount(); ++c) {
+        QTreeWidgetItem * item = top->child(c);
+        const auto i = item->data(1, Qt::UserRole).toULongLong();
+        if (i < folder_hits_.size()) {
+          item->setText(
+            0, folderHitTime(folder_hits_[i].hit.offset_s, folder_hits_[i].bag_start, false));
+        }
+      }
+    }
+  }
+}
+
+void BagNavigatorPanel::updateTimeControls()
+{
+  const TimeDisplay & d = timeDisplay();
+  time_mode_btn_->setText(
+    d.clock ? zoneAbbrev(isEpochNs(start_ns_) ? start_ns_ :
+    QDateTime::currentMSecsSinceEpoch() * 1000000) : QString("mm:ss"));
+  goto_edit_->setToolTip(
+    d.clock ?
+    "Go to a time: type it and press Enter.\n"
+    "  14:32  or  14:32:05.5  or  2026-12-09 14:32:05   wall clock in " + zoneLabel(d.zone_id) +
+    "\n  +8:30  or  510   from the bag start" :
+    "Go to a bag time: type it and press Enter, e.g. 8:30 or 510");
+  goto_edit_->setPlaceholderText(d.clock ? "go to hh:mm" : "go to");
+  if (start_ns_ == 0) {
+    time_label_->setText("--:-- / --:--");
+    time_label_->setToolTip({});
+  } else {
+    setTimeLabel(pending_seek_s_ ? *pending_seek_s_ : currentOffset());
+  }
 }
 
 void BagNavigatorPanel::onSliderReleased()
@@ -3553,7 +3995,7 @@ void BagNavigatorPanel::onSliderReleased()
 
 void BagNavigatorPanel::onSliderMoved(int value)
 {
-  time_label_->setText(fmtTime(value / 1000.0) + " / " + fmtTime(duration_s_));
+  setTimeLabel(value / 1000.0);
 }
 
 void BagNavigatorPanel::onTick()
@@ -3561,6 +4003,25 @@ void BagNavigatorPanel::onTick()
   BAGNAV_PROFILE("panel.onTick");
   ++tick_count_;
   refreshActivity();
+  // RViz got SIGINT (Ctrl+C in its terminal): rclcpp shut its ROS context down, but the
+  // window lives on. Nothing is received any more (no /clock, no map, no service replies),
+  // which otherwise looks like a stuck player. Only restarting RViz recovers.
+  if (node_ && !ros_dead_ &&
+    !node_->get_node_base_interface()->get_context()->is_valid())
+  {
+    ros_dead_ = true;
+    const QString msg =
+      "RViz's ROS connection was shut down (it received Ctrl+C / SIGINT). Displays, /clock "
+      "and the player controls no longer receive anything. Restart RViz.";
+    setStatus("⚠ " + msg);
+    player_label_->setText("⚠ RViz's ROS side is shut down: restart RViz");
+    player_label_->setToolTip(msg);
+    RCLCPP_ERROR(rclcpp::get_logger("rviz_bag_navigator"), "%s", msg.toStdString().c_str());
+  }
+  if (ros_dead_) {
+    playback_box_->setEnabled(false);
+    return;
+  }
   if (tick_count_ % 50 == 0) {  // a new decompressed copy may have appeared meanwhile
     refreshCacheInfo();
     rememberPosition();  // every 5 s: where to continue when switching back to this bag
@@ -3588,24 +4049,33 @@ void BagNavigatorPanel::onTick()
       }
     }
     map_last_clock_ = c;
+    // RViz resets on every jump back (seek back, step back, loop), and in Humble its
+    // displays that wait for TF (scans, map, markers) often stay stuck after it while TF
+    // itself keeps moving. Switching a display off and on rebuilds it as in a fresh RViz.
+    // Once the jumping stops: wait for the player to settle on the new time first.
+    // (A jump back made here is handled in flushSeek. This is for the others: the bag
+    // looping, or a seek from elsewhere. Pause first, as there: see flushSeek.)
+    if (c >= 0 && revive_last_clock_ >= 0 && c < revive_last_clock_ - kNs / 1000 &&
+      !jump_back_busy_)
+    {
+      const bool was_playing = paused_.load() == 0;
+      jump_back_busy_ = true;
+      const bool asked = playerReady() && ensurePaused();
+      const uint64_t gen = ++revive_gen_;
+      QTimer::singleShot(asked ? 300 : 0, this, [this, gen, was_playing, asked]() {
+        if (gen != revive_gen_) {
+          jump_back_busy_ = false;
+          return;
+        }
+        const int64_t now = clock_->load();
+        rebuildAfterJumpBack(now >= 0 ? now : start_ns_, was_playing && asked, false);
+      });
+    }
+    revive_last_clock_ = c;
   }
   if (tick_count_ % 10 == 0) {  // once per second: find the player, ask if paused
     discoverPlayer();
-    if (paused_client_ && paused_client_->service_is_ready()) {
-      auto alive = alive_;
-      paused_client_->async_send_request(
-        std::make_shared<rosbag2_interfaces::srv::IsPaused::Request>(),
-        [this, alive](rclcpp::Client<rosbag2_interfaces::srv::IsPaused>::SharedFuture f) {
-          if (!alive->load()) {
-            return;
-          }
-          try {
-            paused_.store(f.get()->paused ? 1 : 0);
-          } catch (const std::exception &) {
-            paused_.store(-1);
-          }
-        });
-    }
+    queryPaused();
   }
   if (tick_count_ % 2 == 0) {
     updateWatchTable();
@@ -3703,12 +4173,12 @@ void BagNavigatorPanel::onTick()
   }
   const double off = currentOffset();
   if (!ready || !std::isfinite(off)) {
-    time_label_->setText("--:-- / " + fmtTime(duration_s_));
+    setTimeLabel(std::numeric_limits<double>::quiet_NaN());
     return;
   }
   const QSignalBlocker block(slider_);
   slider_->setValue(static_cast<int>(std::clamp(off, 0.0, duration_s_) * 1000.0));
-  time_label_->setText(fmtTime(off) + " / " + fmtTime(duration_s_));
+  setTimeLabel(off);
 }
 
 // ================================================================ search: rules table
@@ -4171,7 +4641,7 @@ void BagNavigatorPanel::refillResults()
       continue;
     }
     const QColor color = rules[hit.rule].color;
-    auto * item = new QTreeWidgetItem({fmtTime(hit.offset_s), hit.topic, hit.snippet});
+    auto * item = new QTreeWidgetItem({fmtAt(hit.offset_s), hit.topic, hit.snippet});
     item->setToolTip(1, hit.topic);
     item->setToolTip(2, hit.snippet);
     item->setData(0, Qt::UserRole, hit.offset_s);
@@ -4253,7 +4723,7 @@ void BagNavigatorPanel::onResultSelected()
     re = RuleMatcher(rules[hit.rule], case_check_->isChecked()).highlightPattern();
   }
 
-  result_view_->setTitle(QString("%1  @ %2").arg(hit.topic, fmtTime(hit.offset_s)));
+  result_view_->setTitle(QString("%1  @ %2").arg(hit.topic, fmtAt(hit.offset_s, true)));
   if (!result_view_->isPoppedOut()) {
     result_view_->show();
   }
@@ -4280,6 +4750,22 @@ rviz_common::properties::Property * childProp(
     }
   }
   return nullptr;
+}
+
+// Enabled displays, groups opened up (a group itself is left as it is).
+void enabledDisplays(rviz_common::DisplayGroup * group, std::vector<rviz_common::Display *> & out)
+{
+  for (int i = 0; group && i < group->numDisplays(); ++i) {
+    rviz_common::Display * d = group->getDisplayAt(i);
+    if (!d || !d->isEnabled()) {
+      continue;
+    }
+    if (auto * sub = dynamic_cast<rviz_common::DisplayGroup *>(d)) {
+      enabledDisplays(sub, out);
+    } else {
+      out.push_back(d);
+    }
+  }
 }
 
 bool hasMarkerDisplay(rviz_common::DisplayGroup * group)
@@ -4494,6 +4980,22 @@ void BagNavigatorPanel::updateMapMarkers(bool report)
   }
 }
 
+void BagNavigatorPanel::reviveDisplays()
+{
+  auto * vm = dynamic_cast<rviz_common::VisualizationManager *>(getDisplayContext());
+  if (!vm) {
+    return;
+  }
+  std::vector<rviz_common::Display *> displays;
+  enabledDisplays(vm->getRootDisplayGroup(), displays);
+  for (auto * d : displays) {
+    d->setEnabled(false);
+  }
+  for (auto * d : displays) {
+    d->setEnabled(true);  // subscribes again: latched topics (map, static TF) come back too
+  }
+}
+
 void BagNavigatorPanel::publishMapMarkers()
 {
   if (map_pub_ && !map_markers_.markers.empty()) {
@@ -4579,7 +5081,7 @@ void BagNavigatorPanel::showHitOnMap(size_t h, bool focus)
       if (!p) {
         setStatus(
           QString("Map: no robot pose within 3 s of %1 (from %2).")
-          .arg(fmtTime(hit.offset_s), QString::fromStdString(pose_track_->source)));
+          .arg(fmtAt(hit.offset_s), QString::fromStdString(pose_track_->source)));
         return;
       }
       setHitTicked(h, true);  // ticks its box too: untick to remove it again
@@ -4590,7 +5092,7 @@ void BagNavigatorPanel::showHitOnMap(size_t h, bool focus)
       }
       setStatus(
         QString("Map: %1 %2 happened at x %3, y %4 (%5).")
-        .arg(fmtTime(hit.offset_s), hit.topic).arg(p->x, 0, 'f', 2).arg(p->y, 0, 'f', 2)
+        .arg(fmtAt(hit.offset_s), hit.topic).arg(p->x, 0, 'f', 2).arg(p->y, 0, 'f', 2)
         .arg(QString::fromStdString(pose_track_->frame)));
     });
 }
@@ -4928,7 +5430,7 @@ void BagNavigatorPanel::ensureFolderDialog()
       }
       folder_view_->setTitle(
         QString("%1  %2  @ %3").arg(QDir(fh.bag).dirName(), fh.hit.topic,
-        fmtTime(fh.hit.offset_s)));
+        folderHitTime(fh.hit.offset_s, fh.bag_start, true)));
       folder_view_->setHighlight(re, true);
       folder_view_->setEntries({{QString(), fh.hit.full}});
     });
@@ -5010,6 +5512,7 @@ void BagNavigatorPanel::runFolderSearch(const QString & dir, bool include_compre
         }
         std::vector<SearchHit> hits;
         QString note;
+        int64_t bag_start = 0;
         try {
           const std::string uri = bag.toStdString();
           rosbag2_storage::MetadataIo io;
@@ -5031,9 +5534,10 @@ void BagNavigatorPanel::runFolderSearch(const QString & dir, bool include_compre
               }
             }
           }
+          bag_start = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            md.starting_time.time_since_epoch()).count();
           if (!topics.empty()) {
-            const int64_t start = std::chrono::duration_cast<std::chrono::nanoseconds>(
-              md.starting_time.time_since_epoch()).count();
+            const int64_t start = bag_start;
             std::set<std::string> bad_types;
             hits = searchBagFile(
               uri, md.storage_identifier, start, topics, types, rules, matchers, *cancel,
@@ -5054,9 +5558,9 @@ void BagNavigatorPanel::runFolderSearch(const QString & dir, bool include_compre
         }
         if (!hits.empty() || !note.isEmpty()) {
           QMetaObject::invokeMethod(
-            qApp, [this, alive, cancel, bag, hits = std::move(hits), note]() mutable {
+            qApp, [this, alive, cancel, bag, hits = std::move(hits), note, bag_start]() mutable {
               if (alive->load() && !cancel->load()) {
-                addFolderBagResult(bag, std::move(hits), note);
+                addFolderBagResult(bag, std::move(hits), note, bag_start);
               }
             }, Qt::QueuedConnection);
         }
@@ -5119,7 +5623,7 @@ void BagNavigatorPanel::stopFolderSearch()
 }
 
 void BagNavigatorPanel::addFolderBagResult(
-  const QString & bag, std::vector<SearchHit> hits, const QString & note)
+  const QString & bag, std::vector<SearchHit> hits, const QString & note, int64_t bag_start)
 {
   if (!folder_tree_) {
     return;
@@ -5142,7 +5646,8 @@ void BagNavigatorPanel::addFolderBagResult(
   }
   for (auto & hit : hits) {
     const size_t i = folder_hits_.size();
-    auto * item = new QTreeWidgetItem(top, {fmtTime(hit.offset_s), hit.topic, hit.snippet});
+    auto * item = new QTreeWidgetItem(
+      top, {folderHitTime(hit.offset_s, bag_start, false), hit.topic, hit.snippet});
     item->setData(0, Qt::UserRole, bag);
     item->setData(0, Qt::UserRole + 1, hit.offset_s);
     item->setData(1, Qt::UserRole, static_cast<qulonglong>(i));
@@ -5152,7 +5657,7 @@ void BagNavigatorPanel::addFolderBagResult(
       item->setIcon(0, dotIcon(color));
       item->setForeground(1, color);
     }
-    folder_hits_.push_back({bag, std::move(hit)});
+    folder_hits_.push_back({bag, std::move(hit), bag_start});
   }
   folder_tree_->addTopLevelItem(top);
   if (top->childCount() > 0) {
@@ -5971,7 +6476,7 @@ void BagNavigatorPanel::setWatchHistory(WatchEntry & w, bool on)
 QString BagNavigatorPanel::historyHeader(int64_t clock_ns) const
 {
   const QString t = (clock_ns >= 0 && start_ns_ > 0) ?
-    fmtTime(static_cast<double>(clock_ns - start_ns_) / kNs) : QString("?");
+    fmtAt(static_cast<double>(clock_ns - start_ns_) / kNs) : QString("?");
   return "--- " + t + " ---";
 }
 
@@ -6076,7 +6581,7 @@ void BagNavigatorPanel::updateWatchTable()
     QString texts[6];
     if (cols & kStatTime) {
       texts[0] = (w.last_clock_ns >= 0 && start_ns_ > 0) ?
-        fmtTime(static_cast<double>(w.last_clock_ns - start_ns_) / kNs) : QString("-");
+        fmtAt(static_cast<double>(w.last_clock_ns - start_ns_) / kNs) : QString("-");
     }
     if (cols & kStatAge) {
       texts[1] = (w.last_clock_ns >= 0 && now >= 0) ?
@@ -6220,15 +6725,18 @@ int BagNavigatorPanel::beginTask(
   const QString & text, std::function<void()> cancel, int show_after_ms)
 {
   ActivityTask t;
-  t.id = next_task_id_++;
+  const int id = next_task_id_++;
+  t.id = id;
   t.text = text;
   t.cancel = std::move(cancel);
   t.shown_at_ms = QDateTime::currentMSecsSinceEpoch() + show_after_ms;
   tasks_.push_back(std::move(t));
   if (show_after_ms <= 0) {
+    // May add tasks of its own (the decompression row): return this task's id, not back()'s,
+    // or the caller ends the wrong row and this one stays forever.
     refreshActivity();
   }
-  return tasks_.back().id;
+  return id;
 }
 
 void BagNavigatorPanel::setTask(int id, const QString & text, int percent)
@@ -6360,12 +6868,6 @@ void BagNavigatorPanel::refreshActivity()
   activity_box_->setVisible(any);
 }
 
-void BagNavigatorPanel::setStatus(const QString & text)
-{
-  status_text_ = text;
-  showStatus();
-}
-
 namespace
 {
 enum class Severity { Info, Ok, Warn, Error };
@@ -6395,6 +6897,150 @@ Severity severityOf(const QString & t)
   return Severity::Info;
 }
 }  // namespace
+
+void BagNavigatorPanel::setStatus(const QString & text)
+{
+  status_text_ = text;
+  // Same message again (a retry, a repeated click): count it rather than flood the history.
+  if (!status_history_.empty() && status_history_.back().text == text) {
+    auto & e = status_history_.back();
+    ++e.repeat;
+    e.time = QDateTime::currentDateTime();
+  } else {
+    status_history_.push_back(
+      StatusEntry{QDateTime::currentDateTime(), text, static_cast<int>(severityOf(text)), 1});
+    while (status_history_.size() > kStatusHistoryMax) {
+      status_history_.pop_front();
+    }
+  }
+  showStatus();
+  refreshStatusHistory();
+}
+
+namespace
+{
+QIcon severityIcon(int sev, const QStyle * style)
+{
+  static const std::pair<const char *, QStyle::StandardPixmap> icons[] = {
+    {"dialog-information", QStyle::SP_MessageBoxInformation},
+    {"emblem-ok", QStyle::SP_DialogApplyButton},
+    {"dialog-warning", QStyle::SP_MessageBoxWarning},
+    {"dialog-error", QStyle::SP_MessageBoxCritical},
+  };
+  const auto & [theme, fallback] = icons[std::clamp(sev, 0, 3)];
+  QIcon icon = QIcon::fromTheme(theme);
+  return icon.isNull() ? style->standardIcon(fallback) : icon;
+}
+
+QString statusEntryLine(const BagNavigatorPanel::StatusEntry & e)
+{
+  static const char * names[] = {"info", "ok", "WARN", "ERROR"};
+  QString line = e.time.toString("HH:mm:ss") + "  [" + names[std::clamp(e.sev, 0, 3)] + "]  " +
+    e.text;
+  if (e.repeat > 1) {
+    line += QString("  (×%1)").arg(e.repeat);
+  }
+  return line;
+}
+}  // namespace
+
+void BagNavigatorPanel::refreshStatusHistory()
+{
+  if (!status_history_btn_) {
+    return;
+  }
+  int problems = 0;
+  for (const auto & e : status_history_) {
+    problems += e.sev >= static_cast<int>(Severity::Warn) ? 1 : 0;
+  }
+  status_history_btn_->setText(QString::number(status_history_.size()));
+  // Hover: the last 5 in full, newest first.
+  QStringList tip{"Status history (newest first, click for all " +
+    QString::number(status_history_.size()) + "):"};
+  int n = 0;
+  for (auto it = status_history_.rbegin(); it != status_history_.rend() && n < 5; ++it, ++n) {
+    tip << statusEntryLine(*it).toHtmlEscaped();
+  }
+  if (problems > 0) {
+    tip.insert(1, QString("<b>%1 warning/error message(s)</b>").arg(problems));
+  }
+  status_history_btn_->setToolTip("<p style='white-space:pre-wrap'>" + tip.join("<br>") + "</p>");
+  if (!status_history_list_) {
+    return;
+  }
+  status_history_list_->clear();
+  for (auto it = status_history_.rbegin(); it != status_history_.rend(); ++it) {
+    auto * item = new QListWidgetItem(severityIcon(it->sev, style()), statusEntryLine(*it));
+    item->setToolTip(it->text);
+    if (it->sev == static_cast<int>(Severity::Error)) {
+      item->setForeground(QColor(220, 50, 47));
+    } else if (it->sev == static_cast<int>(Severity::Warn)) {
+      item->setForeground(QColor(200, 130, 0));
+    }
+    status_history_list_->addItem(item);
+  }
+}
+
+void BagNavigatorPanel::showStatusHistory()
+{
+  if (status_history_dlg_) {
+    status_history_dlg_->raise();
+    status_history_dlg_->activateWindow();
+    return;
+  }
+  auto * dlg = new QDialog(this);
+  dlg->setAttribute(Qt::WA_DeleteOnClose);
+  dlg->setWindowTitle("Bag Navigator: status history");
+  dlg->resize(720, 360);
+  auto * lay = new QVBoxLayout(dlg);
+  auto * hint = new QLabel(
+    QString("Newest first, last %1 messages. Repeats are counted (×N). "
+    "Select rows and Ctrl+C, or Copy all.").arg(kStatusHistoryMax));
+  hint->setWordWrap(true);
+  lay->addWidget(hint);
+  status_history_list_ = new QListWidget;
+  status_history_list_->setWordWrap(true);
+  status_history_list_->setTextElideMode(Qt::ElideNone);
+  status_history_list_->setSelectionMode(QAbstractItemView::ExtendedSelection);
+  status_history_list_->setAlternatingRowColors(true);
+  lay->addWidget(status_history_list_, 1);
+  auto * row = new QHBoxLayout;
+  auto * copy_sel = new QPushButton("Copy selected");
+  auto * copy_all = new QPushButton("Copy all");
+  auto * clear = new QPushButton("Clear");
+  auto * close = new QPushButton("Close");
+  row->addWidget(copy_sel);
+  row->addWidget(copy_all);
+  row->addWidget(clear);
+  row->addStretch(1);
+  row->addWidget(close);
+  lay->addLayout(row);
+  auto copyRows = [this](bool selected_only) {
+      QStringList lines;
+      for (int i = 0; i < status_history_list_->count(); ++i) {
+        auto * item = status_history_list_->item(i);
+        if (!selected_only || item->isSelected()) {
+          lines << item->text();
+        }
+      }
+      QApplication::clipboard()->setText(lines.join('\n'));
+    };
+  connect(copy_sel, &QPushButton::clicked, dlg, [copyRows]() {copyRows(true);});
+  connect(copy_all, &QPushButton::clicked, dlg, [copyRows]() {copyRows(false);});
+  auto * shortcut = new QAction(dlg);
+  shortcut->setShortcut(QKeySequence::Copy);
+  dlg->addAction(shortcut);
+  connect(shortcut, &QAction::triggered, dlg, [copyRows]() {copyRows(true);});
+  connect(clear, &QPushButton::clicked, dlg, [this]() {
+      status_history_.clear();
+      refreshStatusHistory();
+    });
+  connect(close, &QPushButton::clicked, dlg, &QDialog::close);
+  connect(dlg, &QObject::destroyed, this, [this]() {status_history_list_ = nullptr;});
+  status_history_dlg_ = dlg;
+  refreshStatusHistory();
+  dlg->show();
+}
 
 void BagNavigatorPanel::showStatus()
 {

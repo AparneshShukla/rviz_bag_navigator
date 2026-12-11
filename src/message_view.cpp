@@ -38,6 +38,7 @@
 
 #include "rviz_bag_navigator/profile.hpp"
 #include "rviz_bag_navigator/search.hpp"
+#include "rviz_bag_navigator/time_display.hpp"
 
 namespace rviz_bag_navigator
 {
@@ -243,9 +244,55 @@ private:
   int i_{0};
 };
 
+// Times since 1970 in the fields under `item`, shown as dates in the chosen time zone:
+// a sec / nanosec pair (builtin_interfaces/Time) on its parent ("stamp"), and number fields
+// named like *time* / *stamp* holding s, ms, µs or ns next to the number. Copy still gives
+// the plain number.
+void annotateTimes(QTreeWidgetItem * item, bool is_root)
+{
+  QString sec, nanosec;
+  bool has_sec = false, has_nanosec = false;
+  for (int i = 0; i < item->childCount(); ++i) {
+    QTreeWidgetItem * c = item->child(i);
+    if (c->childCount() > 0) {
+      annotateTimes(c, false);
+      continue;
+    }
+    const QString key = c->text(0);
+    const QString raw = c->data(1, kValueRole).toString();
+    if (key == "sec" || key == "secs") {
+      sec = raw;
+      has_sec = true;
+    } else if (key == "nanosec" || key == "nsec" || key == "nsecs") {
+      nanosec = raw;
+      has_nanosec = true;
+    } else if (const auto ns = epochFieldNs(key, raw)) {
+      c->setText(1, c->text(1) + "   = " + fmtClock(*ns, true));
+      c->setToolTip(1, raw + "\n= " + fmtClock(*ns, true) + "  (time since 1970)");
+    }
+  }
+  if (!is_root && has_sec && has_nanosec) {
+    if (const auto ns = epochPairNs(sec, nanosec)) {
+      const QString old = item->text(1);
+      item->setText(1, old.isEmpty() ? fmtClock(*ns, true) : fmtClock(*ns, true) + "   " + old);
+      item->setForeground(1, kDimColor);
+      item->setToolTip(1, QString("sec %1, nanosec %2\n= %3").arg(sec, nanosec, fmtClock(*ns, true)));
+    }
+  }
+}
+
+void fillTreeItems(QTreeWidgetItem * root, const QString & text);
+
+// MessageFormatter's YAML-like text as tree items under `root`, with epoch times marked.
+void fillTree(QTreeWidgetItem * root, const QString & text)
+{
+  fillTreeItems(root, text);
+  annotateTimes(root, true);
+}
+
 // MessageFormatter's YAML-like text ("key: value", nested by 2 spaces, "-" list items),
 // as tree items under `root`. String fields holding JSON become JSON subtrees.
-void fillTree(QTreeWidgetItem * root, const QString & text)
+void fillTreeItems(QTreeWidgetItem * root, const QString & text)
 {
   if (looksLikeJson(text)) {  // a jq result, or a JSON message
     JsonTree(text).fill(root, QString());
@@ -873,6 +920,13 @@ QString MessageView::shownText() const
     }
   }
   return parts.join('\n');
+}
+
+void MessageView::refresh()
+{
+  if (!entries_.empty()) {
+    render();
+  }
 }
 
 void MessageView::render()

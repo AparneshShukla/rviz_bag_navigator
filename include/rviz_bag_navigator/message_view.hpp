@@ -72,6 +72,9 @@ public:
   QString jqPath() const;
   void setJqPath(const QString & path);
 
+  /// Draws the entries again (e.g. after the time zone changed).
+  void refresh();
+
   /// Text of what is shown (Readable copies as Text).
   QString shownText() const;
 
