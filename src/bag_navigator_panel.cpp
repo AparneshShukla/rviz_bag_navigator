@@ -6906,9 +6906,21 @@ void BagNavigatorPanel::setStatus(const QString & text)
     auto & e = status_history_.back();
     ++e.repeat;
     e.time = QDateTime::currentDateTime();
+    RCLCPP_DEBUG(
+      rclcpp::get_logger("rviz_bag_navigator.status"), "(x%d) %s", e.repeat,
+      text.toStdString().c_str());
   } else {
+    const Severity sev = severityOf(text);
+    // Mirror the panel's status line into the ROS log so it lands next to RViz's own output.
+    const auto logger = rclcpp::get_logger("rviz_bag_navigator.status");
+    const std::string line = text.toStdString();
+    switch (sev) {
+      case Severity::Error: RCLCPP_ERROR(logger, "%s", line.c_str()); break;
+      case Severity::Warn: RCLCPP_WARN(logger, "%s", line.c_str()); break;
+      default: RCLCPP_INFO(logger, "%s", line.c_str()); break;
+    }
     status_history_.push_back(
-      StatusEntry{QDateTime::currentDateTime(), text, static_cast<int>(severityOf(text)), 1});
+      StatusEntry{QDateTime::currentDateTime(), text, static_cast<int>(sev), 1});
     while (status_history_.size() > kStatusHistoryMax) {
       status_history_.pop_front();
     }
